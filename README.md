@@ -2,7 +2,7 @@
 
 Interfaccia desktop in Python per il controllo CAT del ricetrasmettitore **Icom IC-7400**, con gestione VFO, filtri e Twin PBT, Band Scope, integrazione DX Cluster e analisi AI locale.
 
-![IC-7400 CAT Station Control](docs/screenshot.jpg)
+
 
 ## Funzionalità principali
 
