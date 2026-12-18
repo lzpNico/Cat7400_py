@@ -1,4 +1,5 @@
 import base64
+import copy
 import hashlib
 import json
 import threading
@@ -254,7 +255,7 @@ class CAT4OMController:
 
     def _radio_state(self):
         with self._state_lock:
-            return self._states.get(self.radio_id, {}).copy()
+            return copy.deepcopy(self._states.get(self.radio_id, {}))
 
     def _vfos(self):
         return self._radio_state().get("vfos", {})
@@ -364,3 +365,6 @@ class CAT4OMController:
             self._ws.close()
         finally:
             self._fail_pending(CAT4OMError("Connessione CAT4OM chiusa."))
+            receiver = getattr(self, "_receiver", None)
+            if receiver is not None and receiver is not threading.current_thread():
+                receiver.join(timeout=1.0)

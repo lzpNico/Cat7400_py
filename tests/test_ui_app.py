@@ -1,16 +1,17 @@
 import unittest
 import json
+import queue
 import socket
 import errno
 import threading
 import tkinter as tk
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from ui_app import CATApp, load_eibi_schedule, locator_to_coordinates
 from cat4om_protocol import CAT4OMController
-from dx_cluster_client import DXClusterClient
+from dx_cluster_client import DXClusterClient, parse_dx_spot_line
 from local_gemma import ScanDecision
 from radio_audio import AudioDSPFeatures
 
@@ -47,6 +48,33 @@ class CATAppHeaderLayoutTests(unittest.TestCase):
 
 
 class CATAppShutdownTests(unittest.TestCase):
+    def test_worker_ui_dispatch_queues_without_touching_tk(self):
+        app = CATApp.__new__(CATApp)
+        app.root = Mock()
+        app._ui_thread_id = threading.get_ident() - 1
+        app._ui_callbacks = queue.Queue()
+        app._closing = False
+        callback = Mock()
+
+        app._dispatch_to_ui(callback, "result")
+
+        app.root.after.assert_not_called()
+        queued_callback, args = app._ui_callbacks.get_nowait()
+        self.assertIs(queued_callback, callback)
+        self.assertEqual(args, ("result",))
+
+    def test_worker_ui_dispatch_drops_callbacks_while_closing(self):
+        app = CATApp.__new__(CATApp)
+        app.root = Mock()
+        app._ui_thread_id = threading.get_ident() - 1
+        app._ui_callbacks = queue.Queue()
+        app._closing = True
+
+        app._dispatch_to_ui(Mock())
+
+        app.root.after.assert_not_called()
+        self.assertTrue(app._ui_callbacks.empty())
+
     def test_window_close_stops_polling_and_closes_the_rig(self):
         app = CATApp.__new__(CATApp)
         app.root = Mock()
@@ -141,6 +169,35 @@ class CATAppVFOClickTests(unittest.TestCase):
             app.vfo_b_sub_lbl.config.call_args.kwargs["font"],
             ("Consolas", 24, "bold"),
         )
+
+
+class CATAppVFOProbeTests(unittest.TestCase):
+    def test_probe_restores_original_vfo_after_frequency_read_failure(self):
+        app = CATApp.__new__(CATApp)
+        app.running = True
+        app.rig = Mock()
+        app.rig.select_vfo.side_effect = [True, True]
+        app.rig.get_frequency.side_effect = OSError("frequency read failed")
+        app.active_vfo = "A"
+        app.scanning = False
+        app.probing_vfo = False
+        app.root = Mock()
+        app._start_radio_thread = lambda target: target()
+        app._update_vfo_ab_labels = Mock()
+
+        with patch("ui_app.time.sleep"), patch(
+            "ui_app.messagebox.showerror"
+        ) as showerror:
+            app.probe_inactive_vfo()
+            scheduled = app.root.after.call_args.args
+            scheduled[1](*scheduled[2:])
+
+        self.assertEqual(
+            app.rig.select_vfo.call_args_list,
+            [call("B"), call("A")],
+        )
+        self.assertFalse(app.probing_vfo)
+        showerror.assert_called_once()
 
 
 class CATAppScopeCursorTests(unittest.TestCase):
@@ -402,12 +459,15 @@ class CATAppStationSettingsTests(unittest.TestCase):
                 config_path.write_text(
                     '{"port": "COM9", "gemma_enabled": true}', encoding="utf-8"
                 )
-                with patch("ui_app.CONFIG_FILE", str(config_path)):
+                with patch("ui_app.CONFIG_FILE", str(config_path)), patch(
+                    "ui_app.list_input_devices",
+                    return_value=["Microfono (2- USB Audio CODEC )"],
+                ):
                     app.open_settings()
                     self.assertEqual(
                         [app._settings_notebook.tab(tab, "text")
                          for tab in app._settings_notebook.tabs()],
-                        ["Radio", "DX Cluster", "Stazione"],
+                        ["Radio", "DX Cluster", "Stazione", "Audio", "Ollama"],
                     )
                     app.station_callsign_var.set(" test1 ")
                     app.station_locator_var.set(" jn61ab ")
@@ -430,6 +490,78 @@ class CATAppStationSettingsTests(unittest.TestCase):
                     )
         finally:
             root.destroy()
+
+    def test_audio_device_selection_is_saved_to_config(self):
+        app = CATApp.__new__(CATApp)
+        app.cfg = {}
+        app.audio_input_device_var = Mock()
+        app.audio_input_device_var.get.return_value = "USB Audio Input"
+        app._audio_input_devices = ["USB Audio Input"]
+        app._settings_window = Mock()
+        app.audio_input_status_var = Mock()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.json"
+            config_path.write_text('{"port": "COM9"}', encoding="utf-8")
+            with patch("ui_app.CONFIG_FILE", str(config_path)):
+                app.save_audio_input_device()
+
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(data["audio_input_device"], "USB Audio Input")
+        self.assertEqual(data["port"], "COM9")
+        self.assertEqual(app.cfg["audio_input_device"], "USB Audio Input")
+        app.audio_input_status_var.set.assert_called_once_with(
+            "Ingresso salvato: USB Audio Input"
+        )
+
+    def test_ollama_model_selection_is_saved_and_applied(self):
+        app = CATApp.__new__(CATApp)
+        app.cfg = {}
+        app.gemma_model_var = Mock()
+        app.gemma_model_var.get.return_value = "qwen3:8b"
+        app._ollama_models = ["gemma3:latest", "qwen3:8b"]
+        app._settings_window = Mock()
+        app.gemma_assistant = Mock()
+        app.ollama_model_status_var = Mock()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.json"
+            config_path.write_text('{"port": "COM9"}', encoding="utf-8")
+            with patch("ui_app.CONFIG_FILE", str(config_path)):
+                app.save_ollama_model()
+
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(data["gemma_model"], "qwen3:8b")
+        self.assertEqual(data["port"], "COM9")
+        self.assertEqual(app.cfg["gemma_model"], "qwen3:8b")
+        self.assertEqual(app.gemma_assistant.model, "qwen3:8b")
+        app.ollama_model_status_var.set.assert_called_once_with(
+            "Modello salvato: qwen3:8b"
+        )
+
+    def test_ollama_model_refresh_loads_installed_models(self):
+        app = CATApp.__new__(CATApp)
+        app.gemma_model_var = Mock()
+        app.gemma_model_var.get.return_value = "gemma3:latest"
+        app.gemma_model_combo = Mock()
+        app.gemma_assistant = Mock()
+        app.gemma_assistant.list_models.return_value = [
+            "gemma3:latest",
+            "qwen3:8b",
+        ]
+        app.ollama_model_status_var = Mock()
+
+        app._refresh_ollama_models()
+
+        self.assertEqual(app._ollama_models, ["gemma3:latest", "qwen3:8b"])
+        app.gemma_model_combo.configure.assert_called_once_with(
+            values=["gemma3:latest", "qwen3:8b"]
+        )
+        app.ollama_model_status_var.set.assert_called_once_with(
+            "2 modelli disponibili."
+        )
 
     def test_invalid_locator_is_not_saved(self):
         app = CATApp.__new__(CATApp)
@@ -668,6 +800,17 @@ class CATAppBandStackRecallTests(unittest.TestCase):
 
 
 class CATAppDXClusterTests(unittest.TestCase):
+    def test_parser_accepts_mhz_and_khz_frequency_formats(self):
+        for line, expected in (
+            ("DX de IZ2XYZ: 14.074 EA1ABC FT8", 14074.0),
+            ("DX de IZ2XYZ: 14074.0 EA1ABC FT8", 14074.0),
+            ("DX de IZ2XYZ: 7.074 EA1ABC FT8", 7074.0),
+        ):
+            with self.subTest(line=line):
+                _, spot = parse_dx_spot_line(line)
+                self.assertIsNotNone(spot)
+                self.assertEqual(spot["freq"], expected)
+
     def test_disconnect_closes_socket_during_nonblocking_connection(self):
         client = DXClusterClient(
             dispatch=lambda callback, *args: callback(*args),
@@ -1661,6 +1804,27 @@ class CATAppDXSpotQSYTests(unittest.TestCase):
         thread.call_args_list[1].kwargs["target"]()
         app.rig.set_frequency.assert_called_once_with(21020000)
         app.rig.set_mode_and_filter.assert_called_once_with("CW", "FIL2")
+
+    def test_qsy_rejects_bands_the_ic7400_cannot_tune(self):
+        app = CATApp.__new__(CATApp)
+        app.dx_tree = Mock()
+        app.dx_tree.item.return_value = (
+            "Stati Uniti", "W1ABC", "K2XYZ", "70cm", "FM", "432100.0", "comment"
+        )
+        app.dx_tree.selection.return_value = ("spot-0",)
+        app.freq_input = Mock()
+        app.running = True
+        app.rig = Mock()
+        event = Mock(widget=app.dx_tree)
+
+        with patch("ui_app.messagebox.showwarning") as warning, patch(
+            "ui_app.threading.Thread"
+        ) as thread:
+            app._qsy_from_dx_spot(event)
+
+        warning.assert_called_once()
+        app.rig.set_frequency.assert_not_called()
+        thread.assert_called_once()
 
     def test_selecting_a_spot_forwards_callsign_without_a_radio_connection(self):
         app = CATApp.__new__(CATApp)

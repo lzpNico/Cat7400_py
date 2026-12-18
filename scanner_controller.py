@@ -26,6 +26,8 @@ class ScannerController:
         on_points: Callable[[tuple[ScopePoint, ...]], None] | None = None,
     ) -> ScopeScanResult:
         points = []
+        completed = False
+        scan_error = None
         try:
             for frequency_hz in frequencies:
                 if not should_continue():
@@ -38,10 +40,16 @@ class ScannerController:
                     if on_points is not None:
                         on_points(tuple(points))
             completed = should_continue() and len(points) == len(frequencies)
-            return ScopeScanResult(tuple(points), completed)
+        except Exception as error:
+            scan_error = error
         finally:
             if should_continue():
                 try:
                     rig.set_frequency(center_hz)
-                except Exception:
-                    pass
+                except Exception as restore_error:
+                    if scan_error is not None:
+                        raise restore_error from scan_error
+                    raise
+        if scan_error is not None:
+            raise scan_error
+        return ScopeScanResult(tuple(points), completed)

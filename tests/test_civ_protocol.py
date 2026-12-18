@@ -1,8 +1,11 @@
+import json
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, Mock, call, patch
 
-from civ_protocol import DEFAULT_BAUD, IC7400Controller, load_config
+from civ_protocol import DEFAULT_BAUD, IC7400Controller, load_config, save_config
 
 
 class ControllerInitializationTests(unittest.TestCase):
@@ -69,6 +72,29 @@ class ControllerInitializationTests(unittest.TestCase):
         self.assertEqual(
             config["audio_input_device"], "2- USB Audio CODEC"
         )
+
+    def test_config_save_is_atomic_and_preserves_existing_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text('{"port":"COM9","baud":9600}', encoding="utf-8")
+
+            save_config(str(path), {"baud": 19200})
+
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")),
+                {"port": "COM9", "baud": 19200},
+            )
+
+    def test_config_save_does_not_overwrite_malformed_existing_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = "{invalid"
+            path.write_text(original, encoding="utf-8")
+
+            with self.assertRaises(json.JSONDecodeError):
+                save_config(str(path), {"baud": 19200})
+
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
 
 
 class ControllerCloseTests(unittest.TestCase):

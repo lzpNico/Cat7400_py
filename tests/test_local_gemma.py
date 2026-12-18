@@ -38,6 +38,32 @@ class LocalGemmaAssistantTests(unittest.TestCase):
         self.assertTrue(payload["stream"] is False)
         self.assertEqual(result, {"ok": True})
 
+    def test_lists_installed_ollama_models(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = (
+            b'{"models":[{"name":"gemma3:latest"},{"name":"qwen3:8b"}]}'
+        )
+
+        with patch(
+            "local_gemma.urllib.request.urlopen", return_value=response
+        ) as urlopen:
+            models = self.assistant.list_models()
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/tags")
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 3.0)
+        self.assertEqual(models, ["gemma3:latest", "qwen3:8b"])
+
+    def test_rejects_malformed_ollama_model_list(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = b'{"models":[{"model":"gemma3"}]}'
+
+        with patch("local_gemma.urllib.request.urlopen", return_value=response):
+            with self.assertRaisesRegex(ValueError, "formato non valido"):
+                self.assistant.list_models()
+
     def test_disabled_gemma_uses_local_rules_without_requesting_model(self):
         self.assistant._ask_ollama_json = Mock()
 
@@ -53,6 +79,20 @@ class LocalGemmaAssistantTests(unittest.TestCase):
         self.assistant._ask_ollama_json.assert_not_called()
         self.assertEqual(decision.action, "hold")
         self.assertEqual(decision.target_khz, 14002.0)
+
+    def test_local_fallback_does_not_hold_on_only_known_qrm_peaks(self):
+        samples = [
+            (14_002_000, 10),
+            (14_002_500, 15),
+            (14_003_000, 50),
+        ]
+        for frequency_hz, _ in samples:
+            self.assistant.mark_qrm(frequency_hz / 1000.0)
+
+        decision = self.assistant._local_rule_fallback(samples)
+
+        self.assertEqual(decision.action, "continue")
+        self.assertEqual(decision.signal_type, "QRM memorizzato")
 
     def test_skip_recommendation_is_remembered_as_qrm(self):
         self.assistant._ask_ollama_json = Mock(return_value={

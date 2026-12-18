@@ -50,6 +50,34 @@ class LocalGemmaAssistant:
         self.qrm_notch_khz: list[float] = []
         self.last_error: Optional[str] = None
 
+    def list_models(self, timeout: float = 3.0) -> list[str]:
+        request = urllib.request.Request(
+            f"{self.base_url}/api/tags",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise RuntimeError(
+                f"Impossibile ottenere i modelli da Ollama: {error}"
+            ) from error
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError("Risposta /api/tags di Ollama non valida.") from error
+
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            raise ValueError("Risposta /api/tags di Ollama non valida.")
+        models = []
+        for item in data["models"]:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise ValueError("Elenco modelli Ollama in formato non valido.")
+            name = item["name"].strip()
+            if not name:
+                raise ValueError("Elenco modelli Ollama contiene un nome vuoto.")
+            models.append(name)
+        return models
+
     def is_known_qrm(self, freq_khz: float, tolerance_khz: float = 0.8) -> bool:
         return any(abs(freq_khz - q) <= tolerance_khz for q in self.qrm_notch_khz)
 
@@ -141,7 +169,13 @@ class LocalGemmaAssistant:
             (frequency, strength)
             for frequency, strength in samples
             if not self.is_known_qrm(round(frequency / 1000.0, 2))
-        ] or samples
+        ]
+        if not filtered:
+            return ScanDecision(
+                action="continue",
+                signal_type="QRM memorizzato",
+                reason="Tutti i picchi rilevati sono già memorizzati come QRM",
+            )
         strengths = sorted(strength for _, strength in filtered)
         noise_floor = strengths[len(strengths) // 2]
         peak_hz, peak_strength = max(filtered, key=lambda item: item[1])

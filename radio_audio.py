@@ -185,6 +185,27 @@ def analyze_audio_samples(samples, sample_rate: int) -> AudioDSPFeatures:
     )
 
 
+def list_input_devices() -> list[str]:
+    try:
+        devices = sounddevice.query_devices()
+    except sounddevice.PortAudioError as error:
+        raise RadioAudioError(
+            f"Impossibile elencare i dispositivi audio: {error}"
+        ) from error
+
+    names = []
+    seen = set()
+    for device in devices:
+        if int(device["max_input_channels"]) <= 0:
+            continue
+        name = str(device["name"]).strip()
+        key = name.casefold()
+        if name and key not in seen:
+            names.append(name)
+            seen.add(key)
+    return names
+
+
 def capture_input_audio(
     device_name: str,
     duration_seconds: float = 2.0,
@@ -200,6 +221,13 @@ def capture_input_audio(
             f"Impossibile elencare i dispositivi audio: {error}"
         ) from error
 
+    exact_candidates = [
+        (index, device)
+        for index, device in enumerate(devices)
+        if int(device["max_input_channels"]) > 0
+        and device_hint
+        and device_hint == str(device["name"]).strip().casefold()
+    ]
     candidates = [
         (index, device)
         for index, device in enumerate(devices)
@@ -207,6 +235,8 @@ def capture_input_audio(
         and device_hint
         and device_hint in str(device["name"]).casefold()
     ]
+    if exact_candidates:
+        candidates = exact_candidates
     if not candidates:
         available = ", ".join(
             str(device["name"])

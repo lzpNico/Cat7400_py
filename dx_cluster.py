@@ -50,7 +50,7 @@ COUNTRY_BY_PREFIX = (
     ("TB", "🇹🇷", "Turchia"), ("TR", "🇬🇦", "Gabon"),
     ("TU", "🇨🇮", "Costa d'Avorio"), ("TN", "🇨🇬", "Congo"),
     ("TT", "🇹🇩", "Ciad"), ("TL", "🇨🇫", "Centrafrica"),
-    ("TK", "🇨🇴", "Corsica"), ("TJ", "🇨🇲", "Camerun"),
+    ("TK", "🇫🇷", "Corsica"), ("TJ", "🇨🇲", "Camerun"),
     ("3A", "🇲🇨", "Monaco"),
     ("3B", "🇲🇺", "Mauritius"), ("3DA", "🇸🇿", "Eswatini"),
     ("3V", "🇹🇳", "Tunisia"), ("3X", "🇬🇳", "Guinea"),
@@ -74,7 +74,7 @@ COUNTRY_BY_PREFIX = (
     ("C3", "🇦🇩", "Andorra"), ("C5", "🇬🇲", "Gambia"),
     ("C6", "🇧🇸", "Bahamas"), ("C9", "🇲🇿", "Mozambico"),
     ("CN", "🇲🇦", "Marocco"), ("CP", "🇧🇴", "Bolivia"),
-    ("CU", "🇦🇿", "Azzorre"), ("CW", "🇺🇾", "Uruguay"),
+    ("CU", "🇵🇹", "Azzorre"), ("CW", "🇺🇾", "Uruguay"),
     ("CY", "🇨🇦", "Canada"), ("D2", "🇦🇴", "Angola"),
     ("D4", "🇨🇻", "Capo Verde"), ("D6", "🇰🇲", "Comore"),
     ("DA", "🇩🇪", "Germania"), ("DB", "🇩🇪", "Germania"),
@@ -94,7 +94,7 @@ COUNTRY_BY_PREFIX = (
     ("ET", "🇪🇹", "Etiopia"), ("EU", "🇧🇾", "Bielorussia"),
     ("EX", "🇰🇬", "Kirghizistan"), ("EY", "🇹🇯", "Tagikistan"),
     ("EZ", "🇹🇲", "Turkmenistan"),
-    ("F", "🇫🇷", "Francia"), ("FT", "🇷🇪", "Reunion"),
+    ("F", "🇫🇷", "Francia"), ("FT", "🇹🇫", "Terre australi e antartiche francesi"),
     ("G", "🇬🇧", "Regno Unito"), ("GD", "🇮🇲", "Isola di Man"),
     ("GI", "🇬🇧", "Irlanda del Nord"), ("GJ", "🇯🇪", "Jersey"),
     ("GM", "🇬🇧", "Scozia"), ("GU", "🇬🇬", "Guernsey"),
@@ -213,6 +213,14 @@ COUNTRY_BY_PREFIX = (
     ("N", "🇺🇸", "Stati Uniti"),
 )
 
+_SORTED_COUNTRY_PREFIXES = tuple(
+    sorted(COUNTRY_BY_PREFIX, key=lambda item: len(item[0]), reverse=True)
+)
+_FT8_FREQUENCIES_KHZ = (
+    1840.0, 3573.0, 5357.0, 7074.0, 10136.0, 14074.0,
+    18100.0, 21074.0, 24915.0, 28074.0, 50313.0, 144174.0,
+)
+
 
 def normalize_callsign(callsign):
     callsign = (callsign or "").strip().upper()
@@ -223,17 +231,21 @@ def country_for_callsign(callsign):
     call = normalize_callsign(callsign)
     if not call:
         return "🏳️", "Sconosciuta"
-    prefixes = sorted(COUNTRY_BY_PREFIX, key=lambda item: len(item[0]), reverse=True)
     components = call.split("/")
-    matches = []
+    short_matches = []
+    component_matches = []
     for component in components:
-        for prefix, flag, country in prefixes:
+        for prefix, flag, country in _SORTED_COUNTRY_PREFIXES:
             if component.startswith(prefix):
-                matches.append((len(component), flag, country))
+                match = (flag, country)
+                component_matches.append(match)
+                if len(component) <= 3:
+                    short_matches.append(match)
                 break
-    if matches:
-        _, flag, country = min(matches, key=lambda match: match[0])
-        return flag, country
+    if short_matches:
+        return short_matches[-1]
+    if component_matches:
+        return component_matches[-1]
     return "🏳️", "Sconosciuta"
 
 
@@ -248,13 +260,13 @@ def band_for_frequency(freq_khz):
 
 def infer_mode(freq_khz, comment=""):
     text = (comment or "").upper()
-    if re.search(r"\bFT4\b|FT4", text):
+    if re.search(r"\bFT4\b", text):
         return "FT4"
-    if re.search(r"\bFT8\b|FT8", text):
+    if re.search(r"\bFT8\b", text):
         return "FT8"
-    if re.search(r"\bCW\b|CWN", text):
+    if re.search(r"\bCW\b", text):
         return "CW"
-    if re.search(r"RTTY|RTTY|PSK|JS8|MSK|DIGI|DIGITAL", text):
+    if re.search(r"RTTY|PSK|JS8|MSK|DIGI|DIGITAL", text):
         return "DIGI"
     if re.search(r"\bSSB\b|\bUSB\b|\bLSB\b|PHONE", text):
         if re.search(r"\bLSB\b", text):
@@ -269,26 +281,28 @@ def infer_mode(freq_khz, comment=""):
 
     if freq_khz is not None:
         band = band_for_frequency(freq_khz)
-        if band in ("160m", "80m", "40m"):
-            if 7000 <= freq_khz < 7150 or 3500 <= freq_khz < 3800:
-                return "LSB"
-            if 1400 <= freq_khz < 2000:
-                return "LSB"
-        if band in ("20m", "17m", "15m", "12m", "10m"):
-            if 14074 <= freq_khz <= 14099:
-                return "FT8"
-            if 21074 <= freq_khz <= 21099:
-                return "FT8"
-            if 28074 <= freq_khz <= 28099:
-                return "FT8"
-            if 1800 <= freq_khz < 2000:
-                return "LSB"
-            if 14000 <= freq_khz < 21000:
-                return "USB"
-        if band in ("2m", "70cm", "23cm", "6m", "4m"):
+        if any(abs(freq_khz - center) <= 0.5 for center in _FT8_FREQUENCIES_KHZ):
+            return "FT8"
+        if band == "160m":
+            return "CW" if freq_khz < 1840.0 else "LSB"
+        if band == "80m":
+            return "CW" if freq_khz < 3600.0 else "LSB"
+        if band == "40m":
+            return "CW" if freq_khz < 7040.0 else "LSB"
+        if band == "30m":
+            return "CW"
+        if band == "20m":
+            return "CW" if freq_khz < 14100.0 else "USB"
+        if band == "17m":
+            return "CW" if freq_khz < 18110.0 else "USB"
+        if band == "15m":
+            return "CW" if freq_khz < 21150.0 else "USB"
+        if band == "12m":
+            return "CW" if freq_khz < 24930.0 else "USB"
+        if band == "10m":
+            return "CW" if freq_khz < 28070.0 else "USB"
+        if band in ("6m", "60m"):
+            return "USB"
+        if band in ("2m", "70cm", "23cm", "4m"):
             return "FM"
-        if 1800 <= freq_khz < 7300:
-            return "CW"
-        if 14000 <= freq_khz < 21450:
-            return "CW"
     return "--"

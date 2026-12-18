@@ -1,6 +1,7 @@
 import json
 import os
 import serial
+import tempfile
 import threading
 
 # --- CONFIGURAZIONE INIZIALE ---
@@ -112,22 +113,31 @@ def load_config(filepath):
     return default_cfg
 
 
-def save_config(filepath, cfg):
+def write_json_atomic(filepath, data):
+    directory = os.path.dirname(os.path.abspath(filepath))
+    temporary_path = None
     try:
-        existing = {}
-        if os.path.exists(filepath):
-            try:
-                with open(filepath, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        existing = data
-            except Exception:
-                pass
-        existing.update(cfg)
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(existing, f, indent=2, ensure_ascii=False)
-    except Exception:
-        pass
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, delete=False
+        ) as file:
+            temporary_path = file.name
+            json.dump(data, file, ensure_ascii=False, indent=2)
+        os.replace(temporary_path, filepath)
+    finally:
+        if temporary_path is not None and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
+def save_config(filepath, cfg):
+    existing = {}
+    if os.path.exists(filepath):
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Il file di configurazione non contiene un oggetto valido.")
+        existing = data
+    existing.update(cfg)
+    write_json_atomic(filepath, existing)
 
 
 def bcd2_to_int(bcd2_bytes):
@@ -161,8 +171,7 @@ def load_memories(filepath):
 
 
 def save_memories(filepath, memories):
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(memories, f, indent=2, ensure_ascii=False)
+    write_json_atomic(filepath, memories)
 
 
 class IC7400Controller:

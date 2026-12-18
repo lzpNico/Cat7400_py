@@ -57,6 +57,15 @@ class ScannerControllerTests(unittest.TestCase):
             [call(14_073_000), call(14_074_000)],
         )
 
+    def test_center_restore_failure_is_reported(self):
+        rig = Mock()
+        rig.get_smeter.return_value = 30
+        rig.set_frequency.side_effect = [True, OSError("restore failed")]
+        scanner = ScannerController(sleep=Mock())
+
+        with self.assertRaisesRegex(OSError, "restore failed"):
+            scanner.scan(rig, 14_074_000, [14_073_000], lambda: True)
+
 
 if __name__ == "__main__":
     unittest.main()

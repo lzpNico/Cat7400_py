@@ -4,7 +4,7 @@ import json
 import os
 import csv
 import math
-import tempfile
+import queue
 import tkinter as tk
 from datetime import datetime, timezone
 from typing import Optional
@@ -24,11 +24,12 @@ from civ_protocol import (
     format_s_level,
     load_memories,
     save_memories,
+    write_json_atomic as _write_json_atomic,
     IC7400Controller,
 )
 from cat4om_protocol import CAT4OMController
 from local_gemma import LocalGemmaAssistant, ScanDecision
-from radio_audio import RadioAudioError, capture_input_audio
+from radio_audio import RadioAudioError, capture_input_audio, list_input_devices
 from dx_cluster_client import (
     DXClusterClient,
     parse_dx_spot_line,
@@ -46,6 +47,7 @@ from widgets import (
     render_scope_canvas,
 )
 from dx_cluster import (
+    band_for_frequency,
     normalize_callsign,
 )
 
@@ -68,21 +70,6 @@ EIBI_TEXT_FIELDS = (
     "time", "days", "itu", "station", "language", "target", "remarks",
     "power", "start", "stop",
 )
-
-
-def _write_json_atomic(filepath, data):
-    directory = os.path.dirname(os.path.abspath(filepath))
-    temporary_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=directory, delete=False
-        ) as file:
-            temporary_path = file.name
-            json.dump(data, file, ensure_ascii=False, indent=2)
-        os.replace(temporary_path, filepath)
-    finally:
-        if temporary_path is not None and os.path.exists(temporary_path):
-            os.unlink(temporary_path)
 
 
 def save_eibi_schedule(filepath, schedule, status):
@@ -200,6 +187,10 @@ def _tk_event_handler(callback):
 class CATApp:
     def __init__(self, root):
         self.root = root
+        self._ui_thread_id = threading.get_ident()
+        self._ui_callbacks = queue.Queue()
+        self._ui_dispatch_after_id = None
+        self._closing = False
         self.cfg = load_config(CONFIG_FILE)
         self.root.title("IC-7400 CAT Station Control")
         self.root.geometry("1440x900")
@@ -220,6 +211,7 @@ class CATApp:
         self.tuning = False
         self.last_freq = None
         self.active_vfo = "A"
+        self._vfo_sync_enabled = True
         self.vfo_a_hz = None
         self.vfo_b_hz = None
         self._vfo_copy_hint = ""
@@ -276,9 +268,7 @@ class CATApp:
         self.dx_connected = False
         self.dx_login_sent = False
         self.dx_client = DXClusterClient(
-            dispatch=lambda callback, *args: self.root.after(
-                0, callback, *args
-            ),
+            dispatch=self._dispatch_to_ui,
             on_line=self._process_dx_line,
             on_connected=self._set_dx_connected,
             on_error=self._set_dx_error,
@@ -312,6 +302,38 @@ class CATApp:
         self._update_mode_filter_buttons()
         self._start_smeter_retain_tick()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._ui_dispatch_after_id = self.root.after(
+            40, self._drain_ui_callbacks
+        )
+
+    def _dispatch_to_ui(self, callback, *args):
+        if getattr(self, "_closing", False):
+            return
+        if not hasattr(self, "_ui_thread_id"):
+            self.root.after(0, callback, *args)
+        elif threading.get_ident() == self._ui_thread_id:
+            self.root.after(0, callback, *args)
+        else:
+            self._ui_callbacks.put((callback, args))
+
+    def _drain_ui_callbacks(self):
+        if self._closing:
+            return
+        try:
+            while not self._closing:
+                try:
+                    callback, args = self._ui_callbacks.get_nowait()
+                except queue.Empty:
+                    break
+                callback(*args)
+        finally:
+            if not self._closing:
+                self._ui_dispatch_after_id = self.root.after(
+                    40, self._drain_ui_callbacks
+                )
+
+    def _on_vfo_sync_changed(self, *_args):
+        self._vfo_sync_enabled = bool(self.vfo_sync_var.get())
 
     def _get_retain_seconds(self):
         try:
@@ -470,6 +492,7 @@ class CATApp:
         ).pack(side="left", padx=(6, 0))
 
         self.vfo_sync_var = tk.BooleanVar(value=True)
+        self.vfo_sync_var.trace_add("write", self._on_vfo_sync_changed)
         tk.Checkbutton(
             header, text="Sync VFO", variable=self.vfo_sync_var,
             font=("Segoe UI", 9, "bold"),
@@ -625,9 +648,13 @@ class CATApp:
         connection = tk.Frame(notebook, bg=THEME["panel"], padx=16, pady=16)
         dx_cluster = tk.Frame(notebook, bg=THEME["panel"], padx=16, pady=16)
         station = tk.Frame(notebook, bg=THEME["panel"], padx=16, pady=16)
+        audio = tk.Frame(notebook, bg=THEME["panel"], padx=16, pady=16)
+        ollama = tk.Frame(notebook, bg=THEME["panel"], padx=16, pady=16)
         notebook.add(connection, text="Radio")
         notebook.add(dx_cluster, text="DX Cluster")
         notebook.add(station, text="Stazione")
+        notebook.add(audio, text="Audio")
+        notebook.add(ollama, text="Ollama")
 
         tk.Label(
             connection, text="Connessione radio",
@@ -704,6 +731,9 @@ class CATApp:
         )
         self.dialog_btn_connect.pack(anchor="w", pady=(18, 0))
         self._on_connection_mode_change()
+
+        self._build_audio_settings(audio, dialog)
+        self._build_ollama_settings(ollama, dialog)
 
         tk.Label(
             dx_cluster, text="DX Cluster",
@@ -807,8 +837,240 @@ class CATApp:
         ).grid(row=4, column=1, sticky="w", padx=(12, 0), pady=(18, 0))
         self.station_callsign_var.trace_add("write", self._clear_station_save_status)
         self.station_locator_var.trace_add("write", self._clear_station_save_status)
-
         self._set_connection_inputs_state(not getattr(self, "running", False))
+
+    def _build_audio_settings(self, parent, dialog):
+        tk.Label(
+            parent,
+            text="Ingresso audio per l'analisi DSP",
+            font=("Segoe UI", 11, "bold"),
+            fg=THEME["fg"],
+            bg=THEME["panel"],
+        ).pack(anchor="w", pady=(0, 12))
+        tk.Label(
+            parent,
+            text=(
+                "Seleziona il dispositivo da cui acquisire l'audio della radio. "
+                "L'elenco mostra solo gli ingressi disponibili."
+            ),
+            font=("Segoe UI", 9),
+            fg=THEME["muted"],
+            bg=THEME["panel"],
+            wraplength=800,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 14))
+        self.audio_input_device_var = tk.StringVar(
+            master=dialog,
+            value=str(self.cfg.get("audio_input_device", "2- USB Audio CODEC")),
+        )
+        self.audio_input_combo = ttk.Combobox(
+            parent,
+            textvariable=self.audio_input_device_var,
+            state="readonly",
+            width=72,
+            style="Dark.TCombobox",
+        )
+        self.audio_input_combo.pack(anchor="w", fill="x", pady=(0, 10))
+        actions = tk.Frame(parent, bg=THEME["panel"])
+        actions.pack(anchor="w")
+        self._make_button(
+            actions,
+            "Aggiorna elenco",
+            self._refresh_audio_input_devices,
+            pady=4,
+        ).pack(side="left", padx=(0, 8))
+        self._make_button(
+            actions,
+            "Salva",
+            self.save_audio_input_device,
+            variant="primary",
+            pady=4,
+        ).pack(side="left")
+        self.audio_input_status_var = tk.StringVar(master=dialog, value="")
+        tk.Label(
+            parent,
+            textvariable=self.audio_input_status_var,
+            font=("Segoe UI", 9),
+            fg=THEME["muted"],
+            bg=THEME["panel"],
+            wraplength=800,
+            justify="left",
+        ).pack(anchor="w", pady=(12, 0))
+        self._audio_input_devices = []
+        self._refresh_audio_input_devices()
+
+    def _refresh_audio_input_devices(self):
+        try:
+            devices = list_input_devices()
+        except RadioAudioError as error:
+            self._audio_input_devices = []
+            self.audio_input_combo.configure(values=())
+            self.audio_input_status_var.set(str(error))
+            return
+
+        self._audio_input_devices = devices
+        current = self.audio_input_device_var.get().strip()
+        selected = next(
+            (name for name in devices if name.casefold() == current.casefold()),
+            None,
+        )
+        if selected is None and current:
+            selected = next(
+                (name for name in devices if current.casefold() in name.casefold()),
+                None,
+            )
+        values = list(devices)
+        if current and selected is None:
+            values.insert(0, current)
+        self.audio_input_combo.configure(values=values)
+        if selected is not None:
+            self.audio_input_device_var.set(selected)
+            self.audio_input_status_var.set(
+                f"{len(devices)} ingressi disponibili."
+            )
+        elif devices:
+            self.audio_input_device_var.set(devices[0])
+            self.audio_input_status_var.set(
+                f"{len(devices)} ingressi disponibili."
+            )
+        else:
+            self.audio_input_status_var.set("Nessun ingresso audio disponibile.")
+
+    def save_audio_input_device(self):
+        selected = self.audio_input_device_var.get().strip()
+        if not selected or selected.casefold() not in {
+            name.casefold() for name in self._audio_input_devices
+        }:
+            messagebox.showwarning(
+                "Ingresso audio",
+                "Seleziona un ingresso audio attualmente disponibile.",
+                parent=self._settings_window,
+            )
+            return
+        try:
+            save_config(CONFIG_FILE, {"audio_input_device": selected})
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+            messagebox.showerror(
+                "Ingresso audio",
+                f"Impossibile salvare il dispositivo audio:\n{error}",
+                parent=self._settings_window,
+            )
+            return
+        self.cfg["audio_input_device"] = selected
+        self.audio_input_status_var.set(
+            f"Ingresso salvato: {selected}"
+        )
+
+    def _build_ollama_settings(self, parent, dialog):
+        tk.Label(
+            parent,
+            text="Modello Ollama",
+            font=("Segoe UI", 11, "bold"),
+            fg=THEME["fg"],
+            bg=THEME["panel"],
+        ).pack(anchor="w", pady=(0, 12))
+        tk.Label(
+            parent,
+            text=(
+                "Aggiorna l'elenco per caricare i modelli installati in Ollama, "
+                "poi seleziona quello da usare per l'analisi AI locale."
+            ),
+            font=("Segoe UI", 9),
+            fg=THEME["muted"],
+            bg=THEME["panel"],
+            wraplength=800,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 14))
+        current_model = str(self.cfg.get("gemma_model", "gemma"))
+        self.gemma_model_var = tk.StringVar(master=dialog, value=current_model)
+        self.gemma_model_combo = ttk.Combobox(
+            parent,
+            textvariable=self.gemma_model_var,
+            state="readonly",
+            width=72,
+            values=(current_model,) if current_model else (),
+            style="Dark.TCombobox",
+        )
+        self.gemma_model_combo.pack(anchor="w", fill="x", pady=(0, 10))
+        actions = tk.Frame(parent, bg=THEME["panel"])
+        actions.pack(anchor="w")
+        self._make_button(
+            actions,
+            "Aggiorna modelli",
+            self._refresh_ollama_models,
+            pady=4,
+        ).pack(side="left", padx=(0, 8))
+        self._make_button(
+            actions,
+            "Salva",
+            self.save_ollama_model,
+            variant="primary",
+            pady=4,
+        ).pack(side="left")
+        self.ollama_model_status_var = tk.StringVar(master=dialog, value="")
+        tk.Label(
+            parent,
+            textvariable=self.ollama_model_status_var,
+            font=("Segoe UI", 9),
+            fg=THEME["muted"],
+            bg=THEME["panel"],
+            wraplength=800,
+            justify="left",
+        ).pack(anchor="w", pady=(12, 0))
+        self._ollama_models = []
+        self.ollama_model_status_var.set(
+            "Premi «Aggiorna modelli» per interrogare Ollama."
+        )
+
+    def _refresh_ollama_models(self):
+        current = self.gemma_model_var.get().strip()
+        try:
+            models = self.gemma_assistant.list_models(timeout=3.0)
+        except (RuntimeError, ValueError) as error:
+            self._ollama_models = []
+            self.gemma_model_combo.configure(
+                values=(current,) if current else ()
+            )
+            self.ollama_model_status_var.set(str(error))
+            return
+
+        self._ollama_models = models
+        values = list(models)
+        if current and current not in models:
+            values.insert(0, current)
+        self.gemma_model_combo.configure(values=values)
+        if not models:
+            status = "Ollama non ha modelli installati."
+        elif current and current not in models:
+            status = (
+                f"{len(models)} modelli disponibili. "
+                f"Il modello configurato '{current}' non risulta installato."
+            )
+        else:
+            status = f"{len(models)} modelli disponibili."
+        self.ollama_model_status_var.set(status)
+
+    def save_ollama_model(self):
+        selected = self.gemma_model_var.get().strip()
+        if not selected or selected not in self._ollama_models:
+            messagebox.showwarning(
+                "Modello Ollama",
+                "Aggiorna l'elenco e seleziona un modello installato.",
+                parent=self._settings_window,
+            )
+            return
+        try:
+            save_config(CONFIG_FILE, {"gemma_model": selected})
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+            messagebox.showerror(
+                "Modello Ollama",
+                f"Impossibile salvare il modello:\n{error}",
+                parent=self._settings_window,
+            )
+            return
+        self.cfg["gemma_model"] = selected
+        self.gemma_assistant.model = selected
+        self.ollama_model_status_var.set(f"Modello salvato: {selected}")
 
     def _clear_station_save_status(self, *_args):
         self.station_save_status_var.set("")
@@ -2100,11 +2362,17 @@ class CATApp:
             freq_hz = int(round(freq_khz * 1000.0))
         except ValueError:
             return
+        if band_for_frequency(freq_khz) in ("4m", "70cm", "23cm"):
+            messagebox.showwarning(
+                "Banda non supportata",
+                "La banda selezionata non è coperta dall'IC-7400.",
+            )
+            return
 
         mode_map = {
             "CW": "CW", "SSB": "USB", "USB": "USB", "LSB": "LSB",
-            "FM": "FM", "AM": "AM", "DIGI": "RTTY", "FT8": "USB",
-            "FT4": "USB", "RTTY": "RTTY",
+            "FM": "FM", "AM": "AM", "DIGI": "USB-D", "FT8": "USB-D",
+            "FT4": "USB-D", "RTTY": "RTTY",
         }
         mode_name = mode_map.get(spot_mode)
 
@@ -2113,19 +2381,36 @@ class CATApp:
         if not self.running or not self.rig:
             messagebox.showwarning("Non connesso", "Connettiti prima all'IC-7400 per eseguire il QSY.")
             return
+        rig = self.rig
+        filt_name = self.current_filter
 
         def _qsy():
+            error = None
             try:
-                self.rig.set_frequency(freq_hz)
-                if mode_name:
-                    self.rig.set_mode_and_filter(mode_name, self.current_filter)
-                    self.current_mode = mode_name
-                    self.root.after(0, self._update_mode_filter_buttons)
-                    self.root.after(0, self.draw_filter_graph, mode_name, self.current_filter, self.pbt_pair)
-            except Exception:
-                pass
+                if not rig.set_frequency(freq_hz):
+                    raise RuntimeError("La radio non ha confermato la frequenza.")
+                if mode_name and not rig.set_mode_and_filter(mode_name, filt_name):
+                    raise RuntimeError("La radio non ha confermato il modo.")
+            except Exception as exc:
+                error = str(exc) or exc.__class__.__name__
+            self._dispatch_to_ui(
+                self._finish_dx_qsy, freq_hz, mode_name, error
+            )
 
         self._start_radio_thread(_qsy)
+
+    def _finish_dx_qsy(self, freq_hz, mode_name, error):
+        if error:
+            messagebox.showerror("QSY da DX Cluster", error)
+            return
+        self.last_freq = freq_hz
+        self._record_vfo_frequency(freq_hz)
+        if mode_name:
+            self.current_mode = mode_name
+            self._update_mode_filter_buttons()
+            self.draw_filter_graph(
+                mode_name, self.current_filter, self.pbt_pair
+            )
 
     def _send_call_to_log4om(self, callsign):
         callsign = str(callsign).strip()
@@ -2144,7 +2429,7 @@ class CATApp:
         except OSError as exc:
             result = f"ERRORE Log4OM: {exc}"
         if result is not None:
-            self.root.after(0, self._append_dx_log, result)
+            self._dispatch_to_ui(self._append_dx_log, result)
 
     def _update_mode_filter_buttons(self):
         for m_name, btn in self.mode_buttons.items():
@@ -2330,7 +2615,7 @@ class CATApp:
                     raise RuntimeError("La radio non ha confermato la nuova frequenza.")
             except Exception as exc:
                 error = str(exc) or exc.__class__.__name__
-            self.root.after(0, self._finish_frequency_step, target_hz, error)
+            self._dispatch_to_ui(self._finish_frequency_step, target_hz, error)
 
         self._start_radio_thread(_worker)
 
@@ -2384,8 +2669,8 @@ class CATApp:
             except Exception as exc:
                 error = str(exc) or exc.__class__.__name__
             if error:
-                self.root.after(
-                    0, messagebox.showerror, "Controllo SPLIT", error
+                self._dispatch_to_ui(
+                    messagebox.showerror, "Controllo SPLIT", error
                 )
 
         self._start_radio_thread(_worker)
@@ -2479,8 +2764,7 @@ class CATApp:
                     pbt_applied = True
             except Exception as exc:
                 error = str(exc) or exc.__class__.__name__
-            self.root.after(
-                0,
+            self._dispatch_to_ui(
                 self._finish_apply_gemma_advice,
                 filter_name if filter_applied else None,
                 (128 + pbt1, 128 + pbt2) if pbt_applied else None,
@@ -2527,7 +2811,9 @@ class CATApp:
                         )
             except Exception as exc:
                 error = f"Errore durante il richiamo della banda: {exc}"
-            self.root.after(0, self._finish_band_stack_recall, error, frequency_hz)
+            self._dispatch_to_ui(
+                self._finish_band_stack_recall, error, frequency_hz
+            )
 
         self._start_radio_thread(_worker)
 
@@ -2582,22 +2868,29 @@ class CATApp:
             return
         self.tuning = True
         self._set_tune_active_ui(True)
+        rig = self.rig
 
         def _worker():
+            error = None
             try:
-                self.rig.start_tuner()
+                if rig.start_tuner() is False:
+                    raise RuntimeError("La radio non ha confermato l'avvio del tuner.")
                 stop_event = getattr(self, "_radio_stop_event", None)
                 if stop_event is None:
                     time.sleep(1.5)
                 else:
                     stop_event.wait(1.5)
-            except Exception:
-                pass
-            finally:
-                self.tuning = False
-                self.root.after(0, lambda: self._set_tune_active_ui(False))
+            except Exception as exc:
+                error = str(exc) or exc.__class__.__name__
+            self._dispatch_to_ui(self._finish_tune, error)
 
         self._start_radio_thread(_worker)
+
+    def _finish_tune(self, error):
+        self.tuning = False
+        self._set_tune_active_ui(False)
+        if error:
+            messagebox.showerror("Tuner", error)
 
     def _update_afe_pills(self):
         self.preamp_pill_var.set(self.preamp_label)
@@ -2874,14 +3167,17 @@ class CATApp:
         if not self.running or not self.rig:
             return
         try:
-            if self.rig.select_vfo(vfo_name):
-                self.active_vfo = vfo_name
-                if target_hz is not None:
-                    self.last_freq = target_hz
-                self._update_vfo_ab_labels()
-                self._flash_copy_hint(f"VFO {vfo_name} selezionato")
-        except Exception:
-            pass
+            if not self.rig.select_vfo(vfo_name):
+                raise RuntimeError(f"La radio non ha confermato il VFO {vfo_name}.")
+            self.active_vfo = vfo_name
+            if target_hz is not None:
+                self.last_freq = target_hz
+            self._update_vfo_ab_labels()
+            self._flash_copy_hint(f"VFO {vfo_name} selezionato")
+        except Exception as exc:
+            messagebox.showerror(
+                "Selezione VFO", str(exc) or exc.__class__.__name__
+            )
 
     def _update_vfo_ab_labels(self):
         self.vfo_a_big_var.set(format_hz_lcd(self.vfo_a_hz))
@@ -2949,30 +3245,62 @@ class CATApp:
         if not self.running or not self.rig or self.scanning or self.probing_vfo:
             return
 
+        rig = self.rig
         orig_vfo = self.active_vfo
         other_vfo = "B" if orig_vfo == "A" else "A"
         self.probing_vfo = True
 
         def _worker():
+            other_freq = None
+            switched = False
+            switch_attempted = False
+            restored = True
+            error = None
             try:
-                if self.rig.select_vfo(other_vfo):
+                switch_attempted = True
+                switched = bool(rig.select_vfo(other_vfo))
+                if switched:
                     time.sleep(0.08)
-                    other_freq = self.rig.get_frequency()
-                    if other_freq is not None:
-                        if other_vfo == "A":
-                            self.vfo_a_hz = other_freq
-                        else:
-                            self.vfo_b_hz = other_freq
-                    self.rig.select_vfo(orig_vfo)
-                    time.sleep(0.06)
-            except Exception:
-                pass
+                    other_freq = rig.get_frequency()
+                else:
+                    error = f"La radio non ha confermato il VFO {other_vfo}."
+            except Exception as exc:
+                error = str(exc) or exc.__class__.__name__
             finally:
-                self.probing_vfo = False
-                self.root.after(0, self._update_vfo_ab_labels)
+                if switch_attempted:
+                    try:
+                        restored = bool(rig.select_vfo(orig_vfo))
+                        if not restored and error is None:
+                            error = f"Impossibile ripristinare il VFO {orig_vfo}."
+                        time.sleep(0.06)
+                    except Exception as exc:
+                        restored = False
+                        error = str(exc) or exc.__class__.__name__
+                self._dispatch_to_ui(
+                    self._finish_vfo_probe,
+                    other_vfo,
+                    other_freq,
+                    restored,
+                    error,
+                )
 
         self._start_radio_thread(_worker)
 
+    def _finish_vfo_probe(self, other_vfo, other_freq, restored, error):
+        self.probing_vfo = False
+        if other_freq is not None:
+            if other_vfo == "A":
+                self.vfo_a_hz = other_freq
+            else:
+                self.vfo_b_hz = other_freq
+        if not restored:
+            self.active_vfo = other_vfo
+        if error:
+            messagebox.showerror(
+                "Sincronizzazione VFO",
+                error,
+            )
+        self._update_vfo_ab_labels()
     def _set_connection_inputs_state(self, enabled):
         state = "normal" if enabled else "disabled"
         try:
@@ -3029,6 +3357,13 @@ class CATApp:
         self._set_connection_inputs_state(not self.running)
 
     def _on_close(self):
+        self._closing = True
+        dispatch_after_id = getattr(self, "_ui_dispatch_after_id", None)
+        if dispatch_after_id is not None:
+            try:
+                self.root.after_cancel(dispatch_after_id)
+            except tk.TclError:
+                pass
         self.running = False
         self.scanning = False
         self.tuning = False
@@ -3539,9 +3874,9 @@ class CATApp:
                 error = self.gemma_assistant.last_error
             finally:
                 self.gemma_busy = False
-        except RadioAudioError as exc:
-            error = str(exc)
-        self.root.after(0, self._finish_audio_analysis, decision, error)
+        except Exception as exc:
+            error = str(exc) or exc.__class__.__name__
+        self._dispatch_to_ui(self._finish_audio_analysis, decision, error)
 
     def _finish_audio_analysis(
         self, decision: Optional[ScanDecision], error: Optional[str]
@@ -3568,12 +3903,12 @@ class CATApp:
     ):
         results = []
         completed = False
+        scan_error = None
         try:
             rig = self.rig
 
             def update_points(points):
-                self.scope_points = list(points)
-                self.root.after(0, self.draw_scope_graph)
+                self._dispatch_to_ui(self._update_scope_points, points)
 
             scanner = getattr(self, "scanner_controller", None)
             if scanner is None:
@@ -3587,15 +3922,17 @@ class CATApp:
             )
             results = list(scan_result.points)
             completed = scan_result.completed
-        except Exception:
-            pass
+        except Exception as exc:
+            scan_error = str(exc) or exc.__class__.__name__
         finally:
-            self.scanning = False
-            self.root.after(0, lambda: self.btn_scan.config(text="▶ Avvia Scan"))
-            self.root.after(0, self._update_band_buttons_state)
+            self._dispatch_to_ui(self._finish_scope_scan, scan_error)
+        if scan_error:
+            return
         if use_gemma:
             if completed:
                 self.gemma_busy = True
+                decision = None
+                error = None
                 try:
                     decision = self.gemma_assistant.analyze_sweep(
                         center_hz,
@@ -3606,20 +3943,35 @@ class CATApp:
                         dx_spots=cluster_spots,
                     )
                     error = self.gemma_assistant.last_error
+                except Exception as exc:
+                    error = str(exc) or exc.__class__.__name__
                 finally:
                     self.gemma_busy = False
-                self.root.after(
-                    0,
-                    self._show_gemma_decision,
-                    decision,
-                    error,
-                )
+                if decision is not None:
+                    self._dispatch_to_ui(
+                        self._show_gemma_decision, decision, error
+                    )
+                elif error:
+                    self._dispatch_to_ui(
+                        self._append_gemma_result,
+                        f"Analisi Gemma non riuscita: {error}",
+                    )
             else:
-                self.root.after(
-                    0,
+                self._dispatch_to_ui(
                     self._set_gemma_progress,
                     "Scansione interrotta: analisi Gemma non eseguita",
                 )
+
+    def _update_scope_points(self, points):
+        self.scope_points = list(points)
+        self.draw_scope_graph()
+
+    def _finish_scope_scan(self, error):
+        self.scanning = False
+        self.btn_scan.config(text="▶ Avvia Scan")
+        self._update_band_buttons_state()
+        if error:
+            messagebox.showerror("Scansione", error)
 
     def open_propagation_window(self):
         window = getattr(self, "_propagation_window", None)
@@ -3658,8 +4010,12 @@ class CATApp:
                     raise RuntimeError("La radio non ha confermato la frequenza.")
             except Exception as exc:
                 error = str(exc) or exc.__class__.__name__
-            self.root.after(
-                0, self._finish_observed_frequency, rig, frequency_hz, error, "Propagazione"
+            self._dispatch_to_ui(
+                self._finish_observed_frequency,
+                rig,
+                frequency_hz,
+                error,
+                "Propagazione",
             )
 
         try:
@@ -3890,7 +4246,9 @@ class CATApp:
                     raise RuntimeError("La radio non ha confermato la frequenza.")
             except (OSError, RuntimeError, ValueError) as exc:
                 error = str(exc) or exc.__class__.__name__
-            self.root.after(0, self._finish_eibi_frequency, rig, frequency_hz, error)
+            self._dispatch_to_ui(
+                self._finish_eibi_frequency, rig, frequency_hz, error
+            )
 
         self._start_radio_thread(tune)
 
@@ -4253,79 +4611,104 @@ class CATApp:
             self.vfo_delta_var.set("Disconnesso • Click su VFO A o VFO B per copiare la frequenza in kHz")
 
     def poll_vfo_fast(self, stop_event=None):
+        rig = self.rig
+        if rig is None:
+            return
         while self.running and not (stop_event and stop_event.is_set()):
             try:
-                if not self.scanning and not self.probing_vfo and self.vfo_sync_var.get():
-                    get_active_vfo = getattr(self.rig, "get_active_vfo", None)
+                if not self.scanning and not self.probing_vfo and self._vfo_sync_enabled:
+                    active_vfo = None
+                    get_active_vfo = getattr(rig, "get_active_vfo", None)
                     if callable(get_active_vfo):
                         active_vfo = get_active_vfo()
-                        if active_vfo in ("A", "B") and active_vfo != self.active_vfo:
-                            self.active_vfo = active_vfo
-                            self.root.after(0, self._update_vfo_ab_labels)
-                    freq = self.rig.get_frequency()
+                    freq = rig.get_frequency()
                     if freq is not None:
-                        delta = 0 if self.last_freq is None else freq - self.last_freq
-                        self._record_vfo_frequency(freq)
-                        self.last_freq = freq
-                        if not self._vfo_copy_hint:
-                            delta_str = (
-                                "Sync attivo • Click su VFO A o VFO B per copiare in kHz"
-                                if delta == 0
-                                else f"VFO step: {'+' if delta > 0 else ''}{delta} Hz"
-                            )
-                            self.root.after(0, self.vfo_delta_var.set, delta_str)
+                        self._dispatch_to_ui(
+                            self._apply_fast_vfo_poll, active_vfo, freq
+                        )
             except Exception:
                 pass
-            time.sleep(0.12)
+            if stop_event is not None:
+                stop_event.wait(0.12)
+            else:
+                time.sleep(0.12)
+
+    def _apply_fast_vfo_poll(self, active_vfo, freq):
+        if self._closing or not self.running:
+            return
+        if active_vfo in ("A", "B"):
+            self.active_vfo = active_vfo
+        delta = 0 if self.last_freq is None else freq - self.last_freq
+        self._record_vfo_frequency(freq)
+        self.last_freq = freq
+        if not self._vfo_copy_hint:
+            delta_str = (
+                "Sync attivo • Click su VFO A o VFO B per copiare in kHz"
+                if delta == 0
+                else f"VFO step: {'+' if delta > 0 else ''}{delta} Hz"
+            )
+            self.vfo_delta_var.set(delta_str)
 
     def poll_slow_telemetry(self, stop_event=None):
+        rig = self.rig
+        if rig is None:
+            return
         while self.running and not (stop_event and stop_event.is_set()):
             try:
                 if not self.scanning and not self.probing_vfo:
-                    mode, filt = self.rig.get_mode_and_filter()
-                    pbt_pair = self.rig.get_twin_pbt_pair()
-                    pre_lbl, att_lbl = self.rig.get_preamp_and_att()
-                    s_val = self.rig.get_smeter()
-
-                    eff_mode = mode if mode is not None else self.current_mode
-                    eff_filt = filt if filt is not None else self.current_filter
-                    mode_or_filt_changed = (eff_mode != self.current_mode) or (eff_filt != self.current_filter)
-
-                    if pbt_pair is not None:
-                        self.pbt_pair = pbt_pair
-                        if eff_mode.replace("-R", "") == "CW":
-                            if mode_or_filt_changed or self._cw_pbt_baseline is None:
-                                if pbt_pair[0] == pbt_pair[1]:
-                                    self._cw_pbt_baseline = pbt_pair
-                        else:
-                            self._cw_pbt_baseline = None
-
-                    if pre_lbl is not None:
-                        self.preamp_label = pre_lbl
-                    if att_lbl is not None:
-                        self.att_label = att_lbl
-                    if pre_lbl is not None or att_lbl is not None:
-                        self.root.after(0, self._update_afe_pills)
-
-                    if mode is not None or filt is not None:
-                        self.current_mode = eff_mode
-                        self.current_filter = eff_filt
-                        self.root.after(0, self._update_mode_filter_buttons)
-                        self.root.after(
-                            0, self.draw_filter_graph,
-                            self.current_mode, self.current_filter, self.pbt_pair
-                        )
-                    elif pbt_pair is not None:
-                        self.root.after(
-                            0, self.draw_filter_graph,
-                            self.current_mode, self.current_filter, self.pbt_pair
-                        )
-
-                    if s_val is not None:
-                        self.root.after(0, self.update_smeter_reading, s_val)
+                    telemetry = (
+                        rig.get_mode_and_filter(),
+                        rig.get_twin_pbt_pair(),
+                        rig.get_preamp_and_att(),
+                        rig.get_smeter(),
+                    )
+                    self._dispatch_to_ui(
+                        self._apply_slow_telemetry, *telemetry
+                    )
             except Exception:
                 pass
-            time.sleep(0.40)
+            if stop_event is not None:
+                stop_event.wait(0.40)
+            else:
+                time.sleep(0.40)
+
+    def _apply_slow_telemetry(self, mode_and_filter, pbt_pair, afe, s_val):
+        if self._closing or not self.running:
+            return
+        mode, filt = mode_and_filter
+        pre_lbl, att_lbl = afe
+        eff_mode = mode if mode is not None else self.current_mode
+        eff_filt = filt if filt is not None else self.current_filter
+        mode_or_filt_changed = (
+            eff_mode != self.current_mode or eff_filt != self.current_filter
+        )
+
+        if pbt_pair is not None:
+            self.pbt_pair = pbt_pair
+            if eff_mode.replace("-R", "") == "CW":
+                if mode_or_filt_changed or self._cw_pbt_baseline is None:
+                    if pbt_pair[0] == pbt_pair[1]:
+                        self._cw_pbt_baseline = pbt_pair
+            else:
+                self._cw_pbt_baseline = None
+
+        if pre_lbl is not None:
+            self.preamp_label = pre_lbl
+        if att_lbl is not None:
+            self.att_label = att_lbl
+        if pre_lbl is not None or att_lbl is not None:
+            self._update_afe_pills()
+
+        if mode is not None or filt is not None:
+            self.current_mode = eff_mode
+            self.current_filter = eff_filt
+            self._update_mode_filter_buttons()
+        if mode is not None or filt is not None or pbt_pair is not None:
+            self.draw_filter_graph(
+                self.current_mode, self.current_filter, self.pbt_pair
+            )
+        if s_val is not None:
+            self.update_smeter_reading(s_val)
 
     def copy_vfo_to_input(self):
         active_hz = self.vfo_a_hz if self.active_vfo == "A" else self.vfo_b_hz

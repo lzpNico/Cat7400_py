@@ -7,6 +7,7 @@ from radio_audio import (
     RadioAudioError,
     analyze_audio_samples,
     capture_input_audio,
+    list_input_devices,
 )
 
 
@@ -96,6 +97,44 @@ class AudioDSPTests(unittest.TestCase):
         self.assertEqual(record.call_args.kwargs["device"], 1)
         self.assertEqual(record.call_args.kwargs["samplerate"], 48000)
         self.assertEqual(record.call_args.kwargs["channels"], 2)
+
+    def test_lists_unique_input_names_and_excludes_output_devices(self):
+        devices = [
+            {"name": "USB Audio", "max_input_channels": 2},
+            {"name": "USB Audio", "max_input_channels": 1},
+            {"name": "Speakers", "max_input_channels": 0},
+            {"name": "Line In", "max_input_channels": 1},
+        ]
+        with patch("radio_audio.sounddevice.query_devices", return_value=devices):
+            self.assertEqual(list_input_devices(), ["USB Audio", "Line In"])
+
+    def test_exact_device_name_wins_over_a_partial_name_match(self):
+        devices = [
+            {
+                "name": "USB Microphone",
+                "max_input_channels": 1,
+                "hostapi": 0,
+                "default_samplerate": 44100.0,
+            },
+            {
+                "name": "USB Microphone 2",
+                "max_input_channels": 1,
+                "hostapi": 1,
+                "default_samplerate": 48000.0,
+            },
+        ]
+        recording = np.zeros((1600, 1), dtype=np.float32)
+        with (
+            patch("radio_audio.sounddevice.query_devices", return_value=devices),
+            patch(
+                "radio_audio.sounddevice.query_hostapis",
+                return_value=[{"name": "MME"}, {"name": "Windows WASAPI"}],
+            ),
+            patch("radio_audio.sounddevice.rec", return_value=recording) as record,
+        ):
+            capture_input_audio("USB Microphone", duration_seconds=0.2)
+
+        self.assertEqual(record.call_args.kwargs["device"], 0)
 
     def test_retries_input_with_another_host_api_after_stream_error(self):
         devices = [

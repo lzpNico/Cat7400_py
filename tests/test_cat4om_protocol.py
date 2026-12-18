@@ -70,6 +70,17 @@ class CAT4OMControllerTests(unittest.TestCase):
         finally:
             controller.close()
 
+    def test_radio_state_is_returned_as_an_independent_snapshot(self):
+        ws = FakeWebSocket(welcome())
+        with patch("cat4om_protocol.websocket.create_connection", return_value=ws):
+            controller = CAT4OMController("127.0.0.1", 17301)
+        try:
+            snapshot = controller._radio_state()
+            snapshot["vfos"]["A"]["frequency"] = 1
+            self.assertEqual(controller.get_frequency(), 14074000)
+        finally:
+            controller.close()
+
     def test_writes_request_ownership_before_changing_frequency(self):
         ws = FakeWebSocket(welcome())
         with patch("cat4om_protocol.websocket.create_connection", return_value=ws):

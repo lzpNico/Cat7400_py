@@ -21,7 +21,7 @@ def parse_dx_spot_line(line: str) -> tuple[str, dict[str, object] | None]:
     clean = re.sub(r"[\x00-\x08\x0b-\x1f\x7f\ufffd]", "", clean)
     match = re.search(
         r"\bDX\s+de\s+([^\s:]+)(?:\s*:)?\s+"
-        r"([0-9]{4,6}(?:[.,][0-9]+)?)(?:\s+|,\s*)"
+        r"([0-9]{1,6}(?:[.,][0-9]+)?)(?:\s+|,\s*)"
         r"([A-Za-z0-9][A-Za-z0-9/.-]*)",
         clean,
         re.I,
