@@ -1,0 +1,4 @@
+pyserial>=3.5,<4
+websocket-client>=1.8,<2
+numpy>=1.23,<3
+sounddevice>=0.5.2,<1

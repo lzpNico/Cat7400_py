@@ -1,0 +1,3 @@
+DX Cluster flag icons are downloaded from https://flagcdn.com.
+FlagCDN flags are based on Wikimedia Commons source files. See https://flagpedia.net/download/api.
+The provider appreciates a backlink to https://flagpedia.net.

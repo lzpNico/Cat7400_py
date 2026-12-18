@@ -1,0 +1,29 @@
+{
+  "port": "COM3",
+  "baud": 19200,
+  "civ_addr": "66h",
+  "dx_servers": [
+    {
+      "host": "cluster.iz3mez.it",
+      "port": 8000,
+      "callsign": "iu3lzp",
+      "password": "iu3lzp"
+    }
+  ],
+  "dx_host": "cluster.iz3mez.it",
+  "dx_port": 8000,
+  "dx_call": "iu3lzp",
+  "dx_password": "iu3lzp",
+  "connection_mode": "direct",
+  "cat4om_host": "127.0.0.1",
+  "cat4om_port": 17301,
+  "cat4om_radio_id": "icom/icom-ic746pro",
+  "cat4om_password": "",
+  "gemma_enabled": true,
+  "gemma_model": "gemma",
+  "gemma_base_url": "http://127.0.0.1:11434",
+  "audio_input_device": "2- USB Audio CODEC",
+  "clock_mode": "UTC",
+  "station_callsign": "IU3LZP",
+  "station_locator": "JN55WK"
+}

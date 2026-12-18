@@ -1,0 +1,32 @@
+[
+  {
+    "name": "20m FT8",
+    "freq_hz": 14074000,
+    "mode": "USB",
+    "filter": "FIL1"
+  },
+  {
+    "name": "40m SSB",
+    "freq_hz": 7150000,
+    "mode": "LSB",
+    "filter": "FIL2"
+  },
+  {
+    "name": "20m CW DX",
+    "freq_hz": 14025000,
+    "mode": "CW",
+    "filter": "FIL2"
+  },
+  {
+    "name": "80m Local",
+    "freq_hz": 3650000,
+    "mode": "LSB",
+    "filter": "FIL1"
+  },
+  {
+    "name": "qso mattina",
+    "freq_hz": 7106000,
+    "mode": "LSB",
+    "filter": "FIL2"
+  }
+]
