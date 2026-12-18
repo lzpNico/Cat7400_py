@@ -30,7 +30,6 @@ Interfaccia desktop in Python per il controllo CAT del ricetrasmettitore **Icom 
 
 - Python 3.x
 - Connessione CAT verso l'Icom IC-7400 (interfaccia seriale/USB)
-- Dipendenze Python del progetto *(aggiorna questa sezione con l'eventuale file `requirements.txt`)*
 
 ## Installazione e avvio
 
